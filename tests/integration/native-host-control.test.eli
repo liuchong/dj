@@ -125,6 +125,7 @@
       (await (mkdir root (js-object :recursive t :mode 448))) root))
     (async (root)
       (let* ((path (join root "native.sock")) (creates 0) (renames 0) (sends 0) (receiver nil) (replacement nil)
+             (observed-calls (js-array))
              (server (createServer (lambda (socket)
                (let ((buffer (Buffer/alloc 0)))
                  (js-call socket :on "data" (lambda (bytes)
@@ -136,8 +137,10 @@
                          (setq result (js-object :tools (js-call (js-array "create_thread" "set_thread_title" "list_projects" "read_thread" "send_message_to_thread") :map
                            (lambda (name) (js-object :name name :namespace "codex_app")))))
                          (progn
-                           (js-call (expect (nativeGet params "threadId")) :toBe "caller-native")
-                           (js-call (expect (nativeGet params "turnId")) :toBe "actual-turn")
+                           (js-call observed-calls :push (js-object
+                             :tool (nativeGet params "tool")
+                             :threadId (nativeGet params "threadId")
+                             :turnId (nativeGet params "turnId")))
                            (let ((tool (nativeGet params "tool")) (args (nativeGet params "arguments")))
                              (cond
                                ((= tool "list_projects") (setq result (js-object :projects
@@ -188,12 +191,28 @@
             (js-call (expect (js-call (nativeGet manifest "capabilities") :includes "app_tools")) :toBe t)
             (let* ((app-list (await (cursorRequest endpoint (js-object :operation "app_tools"
                      :receiver_epoch (nativeGet manifest "instanceEpoch") :method "tools/list" :params (js-object)) (funcall context))))
+                   (before-app-calls (js-length observed-calls))
                    (app-call (await (cursorRequest endpoint (js-object :operation "app_tools"
                      :receiver_epoch (nativeGet manifest "instanceEpoch") :method "tools/call"
                      :params (js-object :namespace "codex_app" :tool "list_projects" :arguments (js-object))) (funcall context))))
+                   (app-call-custom (await (cursorRequest endpoint (js-object :operation "app_tools"
+                     :receiver_epoch (nativeGet manifest "instanceEpoch") :method "tools/call"
+                     :params (js-object :namespace "codex_app" :tool "list_projects" :threadId "00000000-0000-4000-8000-000000000099" :arguments (js-object))) (funcall context))))
+                   (created-custom (await (cursorRequest endpoint (js-object :operation "create"
+                     :receiver_epoch (nativeGet manifest "instanceEpoch") :key "custom-caller-create"
+                     :caller_thread_id "00000000-0000-4000-8000-000000000088"
+                     :directory root :title "QA custom" :content (js-object :type "text" :text "Explicit initial input")) (funcall context))))
                    (rejected-tool nil))
               (js-call (expect (js-length (nativeGet (nativeGet (nativeGet app-list "data") "data") "tools"))) :toBe 5)
               (js-call (expect (nativeGet (nativeGet (nativeGet app-call "data") "data") "success")) :toBe t)
+              (js-call (expect (nativeGet (nativeGet (nativeGet app-call-custom "data") "data") "success")) :toBe t)
+              (js-call (expect (nativeGet (nativeGet (nativeGet created-custom "data") "data") "thread_id")) :toBe "created-native")
+              (js-call (expect (nativeGet (aref observed-calls before-app-calls) "threadId")) :toBe "caller-native")
+              (js-call (expect (nativeGet (aref observed-calls (1+ before-app-calls)) "threadId")) :toBe "00000000-0000-4000-8000-000000000099")
+              (js-call (expect (js-call (nativeGet (aref observed-calls (1+ before-app-calls)) "turnId") :startsWith "dj-turn-")) :toBe t)
+              (js-call (expect (nativeGet (aref observed-calls (+ before-app-calls 2)) "threadId")) :toBe "00000000-0000-4000-8000-000000000088")
+              (js-call (expect (nativeGet (aref observed-calls (+ before-app-calls 3)) "threadId")) :toBe "00000000-0000-4000-8000-000000000088")
+              (js-call (expect (nativeGet (aref observed-calls (+ before-app-calls 4)) "threadId")) :toBe "00000000-0000-4000-8000-000000000088")
               (try (await (cursorRequest endpoint (js-object :operation "app_tools"
                 :receiver_epoch (nativeGet manifest "instanceEpoch") :method "tools/call"
                 :params (js-object :namespace "codex_app" :tool "arbitrary_tool" :arguments (js-object))) (funcall context)))
@@ -201,10 +220,10 @@
               (js-call (expect rejected-tool) :toBeDefined))
             (js-call (expect (nativeGet (nativeGet (nativeGet created "data") "data") "thread_id")) :toBe "created-native")
             (await (cursorRequest endpoint args (funcall context)))
-            (js-call (expect creates) :toBe 1)
+            (js-call (expect creates) :toBe 2)
             (await (cursorRequest endpoint (js-object :operation "rename" :receiver_epoch (nativeGet manifest "instanceEpoch")
               :thread "created-native" :title "Renamed") (funcall context)))
-            (js-call (expect renames) :toBe 2)
+            (js-call (expect renames) :toBe 3)
             (let ((lookup (await (cursorRequest endpoint (js-object :operation "lookup_create" :key "missing"
               :receiver_epoch (nativeGet manifest "instanceEpoch")) (funcall context)))))
               (js-call (expect (nativeGet (nativeGet (nativeGet lookup "data") "data") "state")) :toBe "unknown")))

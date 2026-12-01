@@ -167,7 +167,7 @@
       (js-call (queryRecentThreads (join codex-home "state_5.sqlite")) :forEach add)
       (Array/from seen)))
 
-  (defasync verifyCallerThread (pipe thread-id &optional turn-id)
+  (defasync verifyCallerThreadWithStatus (pipe thread-id &optional turn-id)
     (let* ((effective-turn (if (and (= (nativeTypeOf turn-id) "string") (> (js-length turn-id) 0))
                              turn-id
                              (str "mcp-turn-" (randomUUID))))
@@ -177,12 +177,18 @@
              :callId (randomUUID) :tool "read_thread"
              :arguments (js-object :threadId thread-id :includeTurns false)))))
            (readback (toolResult reply))
-           (thread (nativeGet readback "thread")))
+           (thread (nativeGet readback "thread"))
+           (status (nativeGet thread "status"))
+           (loaded (and status (= (nativeTypeOf status) "object") (not (= (nativeGet status "type") "notLoaded")))))
       (unless (and (= (nativeGet thread "id") thread-id)
                    (= (nativeGet thread "hostId") "local")
                    (= (nativeGet thread "kind") "codex"))
         (throw (new globalThis.Error "native_caller_unavailable")))
-      (js-object :x-codex-turn-metadata (js-object :thread_id thread-id :turn_id effective-turn))))
+      (js-object :thread_id thread-id :loaded loaded
+        :meta (js-object :x-codex-turn-metadata (js-object :thread_id thread-id :turn_id effective-turn)))))
+
+  (defasync verifyCallerThread (pipe thread-id &optional turn-id)
+    (nativeGet (await (verifyCallerThreadWithStatus pipe thread-id turn-id)) "meta"))
 
   (defun extractTurnMeta (msg)
     (when (= (nativeGet msg "method") "tools/call")
@@ -408,15 +414,59 @@
           :stop_control stop-control
           :resolve_caller (async (pipe owner-pid)
             (let* ((candidates (await (collectCallerCandidates receiver-root owner-pid codex-home live-caller)))
-                   (verified nil) (i 0))
-              (while (and (< i (js-length candidates)) (not verified))
-                (let* ((cid (aref candidates i))
-                       (turn-id (when (and live-caller (= (nativeGet live-caller "thread_id") cid))
-                                  (nativeGet live-caller "turn_id"))))
-                  (try
-                    (setq verified (await (funcall verify-caller pipe cid turn-id)))
-                    (catch rejected nil)))
-                (setq i (1+ i)))
+                   (custom-verifier (not (= verify-caller verifyCallerThread)))
+                   (first-verified nil)
+                   (loaded-verified nil)
+                   (verified nil)
+                   (i 0))
+              (if custom-verifier
+                (while (and (< i (js-length candidates)) (not verified))
+                  (let* ((cid (aref candidates i))
+                         (turn-id (when (and live-caller (= (nativeGet live-caller "thread_id") cid))
+                                    (nativeGet live-caller "turn_id"))))
+                    (try
+                      (setq verified (await (funcall verify-caller pipe cid turn-id)))
+                      (catch rejected nil)))
+                  (setq i (1+ i)))
+                (progn
+                  (while (and (< i (js-length candidates)) (not loaded-verified))
+                    (let* ((cid (aref candidates i))
+                           (turn-id (when (and live-caller (= (nativeGet live-caller "thread_id") cid))
+                                      (nativeGet live-caller "turn_id"))))
+                      (try
+                        (let ((entry (await (verifyCallerThreadWithStatus pipe cid turn-id))))
+                          (unless first-verified (setq first-verified entry))
+                          (when (nativeGet entry "loaded") (setq loaded-verified entry)))
+                        (catch rejected nil)))
+                    (setq i (1+ i)))
+                  (when (and (not loaded-verified) first-verified)
+                    (try
+                      (let* ((meta (nativeGet (nativeGet first-verified "meta") "x-codex-turn-metadata"))
+                             (reply (await (pipeCall pipe "tools/call" (js-object
+                               :callerSource "codex" :namespace "codex_app" :hostId "local"
+                               :threadId (nativeGet meta "thread_id") :turnId (nativeGet meta "turn_id")
+                               :callId (randomUUID) :tool "list_threads"
+                               :arguments (js-object :limit 50)))))
+                             (listed (toolResult reply))
+                             (rows (js-call (or (nativeGet listed "pinnedThreads") (js-array))
+                                     :concat (or (nativeGet listed "threads") (js-array))))
+                             (j 0))
+                        (while (and (< j (js-length rows)) (not loaded-verified))
+                          (let* ((row (aref rows j))
+                                 (status (nativeGet row "status"))
+                                 (is-loaded (and status (= (nativeTypeOf status) "object") (not (= (nativeGet status "type") "notLoaded")))))
+                            (when (and is-loaded (= (nativeGet row "kind") "codex") (= (nativeGet row "hostId") "local"))
+                              (try
+                                (let ((entry (await (verifyCallerThreadWithStatus pipe (nativeGet row "id")))))
+                                  (when (nativeGet entry "loaded") (setq loaded-verified entry)))
+                                (catch rejected nil))))
+                          (setq j (1+ j))))
+                      (catch rejected nil)))
+                  (when loaded-verified
+                    (unless skip-caller-save
+                      (js-call (funcall save-caller receiver-root (nativeGet loaded-verified "thread_id")) :catch (lambda (ignored) nil))))
+                  (let ((chosen (or loaded-verified first-verified)))
+                    (when chosen (setq verified (nativeGet chosen "meta"))))))
               (unless verified (throw (new globalThis.Error "native_caller_unavailable")))
               verified))))
           :catch (lambda (error)
