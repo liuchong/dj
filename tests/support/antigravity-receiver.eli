@@ -6,24 +6,29 @@
          (server (Bun/serve (js-object :hostname "127.0.0.1" :port 0
            :tls (js-object :key (readFileSync (nativeGet config "key")) :cert (readFileSync (nativeGet config "cert")))
            :fetch (async (request)
-             (if (not (= (js-call (nativeGet request "headers") :get "x-codeium-csrf-token") (nativeGet config "token")))
-               (new globalThis.Response "denied" (js-object :status 403))
-               (let* ((url (new globalThis.URL (nativeGet request "url"))) (path (nativeGet url "pathname"))
-                      (data (cond
-                        ((js-call path :endsWith "/GetAllCascadeTrajectories")
-                          (js-object :trajectorySummaries (js-object :original (js-object
-                            :summary "Original" :status "CASCADE_RUN_STATUS_IDLE" :stepCount 1 :lastUserInputStepIndex 0
-                            :trajectoryMetadata (js-object :workspaceUris (js-array (nativeGet config "workspace")))))))
-                        ((js-call path :endsWith "/GetTrajectoryTurns")
-                          (js-object :turns (js-array (js-object :startStepIndex 0 :firstStep (js-object :userInput (js-object :userConfig
-                            (js-object :plannerConfig (js-object :planModel "fixture-model"))))))))
-                        ((js-call path :endsWith "/GetCascadeTrajectorySteps")
-                          (js-object :steps (js-array (js-object :userInput (js-object :userConfig
-                            (js-object :plannerConfig (js-object :planModel "fixture-model")))))))
-                        ((js-call path :endsWith "/SendUserCascadeMessage")
-                          (appendFileSync (nativeGet config "received") (str (JSON/stringify (await (js-call request :json))) "\n"))
-                          (js-object))
-                        (t (js-object)))))
-                 (globalThis.Response/json data))))))))
+             (let* ((url (new globalThis.URL (nativeGet request "url"))) (path (nativeGet url "pathname"))
+                    (token-header (if (js-call path :includes "/product.v1.ConversationService/") "x-antigravity-csrf-token" "x-codeium-csrf-token")))
+               (if (not (= (js-call (nativeGet request "headers") :get token-header) (nativeGet config "token")))
+                 (new globalThis.Response "denied" (js-object :status 403))
+                 (let ((data (cond
+                         ((js-call path :endsWith "/GetAllCascadeTrajectories")
+                           (js-object :trajectorySummaries (js-object :original (js-object
+                             :summary "Original" :status "CASCADE_RUN_STATUS_IDLE" :stepCount 1 :lastUserInputStepIndex 0
+                             :trajectoryMetadata (js-object :workspaceUris (js-array (nativeGet config "workspace")))))))
+                         ((js-call path :endsWith "/ListConversations")
+                           (js-object :conversations (js-array)))
+                         ((js-call path :endsWith "/LoadTrajectory")
+                           (js-object))
+                         ((js-call path :endsWith "/GetTrajectoryTurns")
+                           (js-object :turns (js-array (js-object :startStepIndex 0 :firstStep (js-object :userInput (js-object :userConfig
+                             (js-object :plannerConfig (js-object :planModel "fixture-model"))))))))
+                         ((js-call path :endsWith "/GetCascadeTrajectorySteps")
+                           (js-object :steps (js-array (js-object :userInput (js-object :userConfig
+                             (js-object :plannerConfig (js-object :planModel "fixture-model")))))))
+                         ((js-call path :endsWith "/SendUserCascadeMessage")
+                           (appendFileSync (nativeGet config "received") (str (JSON/stringify (await (js-call request :json))) "\n"))
+                           (js-object))
+                         (t (js-object)))))
+                   (globalThis.Response/json data)))))))))
     (js-call (nativeGet globalThis.process "stdout") :write
       (str (JSON/stringify (js-object :pid (nativeGet globalThis.process "pid") :port (nativeGet server "port"))) "\n"))))
